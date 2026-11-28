@@ -1,7 +1,12 @@
 {
-  "latest": "2026-11-28",
-  "updated_at": "2026-11-27T23:05:53Z",
+  "latest": "2026-11-29",
+  "updated_at": "2026-11-28T21:57:53Z",
   "problems": [
+    {
+      "id": "2026-11-29",
+      "mode": "image",
+      "total_words": 100000
+    },
     {
       "id": "2026-11-28",
       "mode": "image",
