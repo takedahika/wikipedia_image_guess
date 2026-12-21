@@ -157,16 +157,23 @@ def strip_html(text: str) -> str:
     return cleaned
 
 
+MASK_TOKEN = "［？］"
+
+
 def mask_sentence_text(sentence: str, target: str, aliases: list[str], hard_nouns: list[str] | None = None) -> str:
-    """文中のターゲット名・別名・読み仮名を伏せ字（██）に変換する"""
+    """文中のターゲット名・別名・読み仮名を伏せ字（［？］）に変換する。
+    伏せ字は長さに関係なく同じ記号にする（文字数はヒント1で出すので、伏せ字から漏らさない）。
+    1文字の別名（欲望→「欲」など）も伏せる。打てば正解になる語が見えていると即答できてしまうため。"""
     masked = sentence
-    # 正解・別名の伏せ字化
-    terms = sorted(set([target] + aliases), key=len, reverse=True)
+    # 正解・別名の伏せ字化（長い語から先に）
+    terms = sorted({t for t in [target] + aliases if t}, key=len, reverse=True)
     for t in terms:
-        if len(t) >= 2 or t == target:  # 「運」のような1文字の答えも伏せる
-            masked = re.sub(re.escape(t), "█" * len(t), masked, flags=re.IGNORECASE)
-    # 冒頭の読み仮名カッコなどを伏せ字化
-    masked = re.sub(r"（[^）]{1,45}）", "（…）", masked, count=1)
+        masked = re.sub(re.escape(t), MASK_TOKEN, masked, flags=re.IGNORECASE)
+    # 連続した伏せ字はひとつにまとめる
+    masked = re.sub(f"(?:{re.escape(MASK_TOKEN)})+", MASK_TOKEN, masked)
+    # 答えの直後の読み仮名カッコ（「［？］（ちょっかん、英語: intuition）」）だけ伏せる。
+    # ほかの文のカッコ書きは手がかりなので残す。
+    masked = re.sub(re.escape(MASK_TOKEN) + r"（[^）]{1,45}）", MASK_TOKEN + "（…）", masked)
     # 高難度用：キー名詞を伏せる
     if hard_nouns:
         for hn in hard_nouns:
@@ -185,7 +192,8 @@ def fetch_wikipedia_article(title: str, force_mode: str = "auto") -> dict[str, A
         "format": "json",
         "titles": title,
         "redirects": 1,
-        "prop": "extracts|pageimages|categories|redirects|links|info",
+        "prop": "extracts|pageimages|categories|redirects|links|info|pageprops",
+        "ppprop": "disambiguation",
         "exintro": 1,
         "explaintext": 1,
         "piprop": "name|thumbnail|original",
@@ -204,6 +212,9 @@ def fetch_wikipedia_article(title: str, force_mode: str = "auto") -> dict[str, A
     page = next(iter(pages.values()), None)
     if not page or "missing" in page:
         raise ValueError(f"Wikipedia記事が見つかりません: {title}")
+    if "disambiguation" in page.get("pageprops", {}):
+        # 曖昧さ回避ページは出題文もランキングも成り立たない（例:「沈黙」）
+        raise ValueError(f"曖昧さ回避ページのため出題できません: {title}")
 
     canonical_title = normalize_word(page.get("title", title))
     intro_extract = page.get("extract", "").strip()
@@ -414,15 +425,103 @@ def create_masked_summary(extract: str, target: str, aliases: list[str]) -> str:
     """導入部の最初の2文から正解ワードと別名を伏せ字（███）にしたヒント文を生成する"""
     sentences = [s.strip() for s in extract.replace("\n", "").split("。") if s.strip()]
     snippet = "。".join(sentences[:2]) + "。" if sentences else ""
-    masked = snippet
-    terms = sorted(set([target] + aliases), key=len, reverse=True)
-    for t in terms:
-        if len(t) >= 2 or t == target:  # 「運」のような1文字の答えも伏せる
-            masked = re.sub(re.escape(t), "█" * len(t), masked, flags=re.IGNORECASE)
-    masked = re.sub(r"（[^）]{1,45}）", "（…）", masked, count=1)
+    masked = mask_sentence_text(snippet, target, aliases)
     if len(masked) > 180:
         masked = masked[:180] + "…"
     return masked
+
+
+def split_candidate_sentences(text: str) -> list[str]:
+    """記事本文を文に分け、出題文に使える文だけを残す（見出し・箇条書き・曖昧さ回避などは捨てる）"""
+    out: list[str] = []
+    for line in text.replace("\r", "").split("\n"):
+        line = line.strip()
+        if not line or line.startswith("=") or "曖昧さ回避" in line:
+            continue
+        for s in line.split("。"):
+            s = s.strip()
+            if not s:
+                continue
+            s = s + "。"
+            if not (22 <= len(s) <= 120):
+                continue
+            if re.match(r"^[、。・：:（(「『\-－*＊]", s):
+                continue
+            # 「以下は〜の定義である」「詳細は〜を参照」のような案内文は手がかりにならない
+            if re.search(r"(以下|下記|後述|詳細は|参照|を見よ|ディクショナリー)", s):
+                continue
+            if not re.search(r"[一-龥ぁ-ん]", s):
+                continue
+            out.append(s)
+    return list(dict.fromkeys(out))
+
+
+def build_text_puzzle(
+    model: SentenceTransformer,
+    target: str,
+    aliases: list[str],
+    intro_extract: str,
+    body_extract: str,
+) -> dict[str, Any]:
+    """
+    文字版の3つの出題文を「答えを言い当てにくい文 → 言い当てやすい文」の順に選ぶ。
+    以前は記事の第1文（「〇〇とは〜である」という定義）をそのまま最初に出していたため、
+    目隠しプレイで10問中5問が1手で解けてしまい、距離を手がかりに連想する余地がなかった。
+    - 候補: 導入部＋本文先頭の文（答えを伏せ字にしたもの）
+    - 埋め込みで「答えの語」との近さを測り、遠い（＝ぼかした）文から出す
+    - 定義文（導入部の第1文）は最後（第3文・ラストチャンス）に回す
+    """
+    intro_sents = split_candidate_sentences(intro_extract)
+    body_sents = split_candidate_sentences(body_extract)
+    definition_raw = intro_sents[0] if intro_sents else ""
+
+    candidates: list[tuple[str, str]] = []  # (raw, masked)
+    for s in intro_sents[1:] + body_sents:
+        if s == definition_raw:
+            continue
+        m = mask_sentence_text(s, target, aliases)
+        # 伏せ字が多すぎる文（答えの言い換えの連発）や、まったく関係ない文は避ける
+        if m.count(MASK_TOKEN) > 2:
+            continue
+        candidates.append((s, m))
+    candidates = list(dict.fromkeys(candidates))[:40]
+    # 答えの伏せ字［？］を含む文を優先する。含まない文だと「何を当てるのか」が分からない
+    # （2回目の目隠しプレイで偶然・秩序の第1文がこうなり、不満が出た）
+    with_mask = [c for c in candidates if MASK_TOKEN in c[1]]
+    if len(with_mask) >= 2:
+        candidates = with_mask
+
+    chosen: list[tuple[str, str]] = []
+    if candidates:
+        t_emb = model.encode(f"query: {target}", normalize_embeddings=True, show_progress_bar=False)
+        c_embs = model.encode([f"passage: {m}" for _, m in candidates], normalize_embeddings=True, show_progress_bar=False)
+        sims = c_embs @ t_emb
+        order = [int(i) for i in np.argsort(sims)]  # 遠い順
+        n = len(order)
+        if n >= 2:
+            # ［？］入りの文は文脈が濃く、下から3割の文でも1手で当てられた（3問とも1手）。
+            # 1文目はいちばんぼんやりした文、2文目は真ん中あたりにする。
+            i1 = order[0]
+            i2 = order[min(n - 1, n // 2)]
+            if i2 == i1:
+                i2 = order[-1]
+            # 記事の流れが前後しないように、選んだ2文は元の順に並べない（ぼかした方を先に）
+            chosen = [candidates[i1], candidates[i2]]
+        else:
+            chosen = [candidates[order[0]]]
+
+    if definition_raw:
+        chosen.append((definition_raw, mask_sentence_text(definition_raw, target, aliases)))
+    while len(chosen) < 3:
+        chosen.append(("", ""))
+
+    return {
+        "sentence_1": chosen[0][1],
+        "sentence_2": chosen[1][1],
+        "sentence_3": chosen[2][1],
+        "sentence_4": "",
+        "raw_sentences": [c[0] for c in chosen if c[0]],
+    }
 
 
 def compute_rankings(
@@ -476,6 +575,9 @@ def compute_rankings(
 
     scores = 0.40 * sim_title + 0.35 * sim_concept + 0.25 * sim_summary
 
+    alias_set = set(article_info.get("aliases", []))
+    target_chars = set(target)
+
     for idx, w in enumerate(all_words):
         if w == target or w == canonical:
             continue
@@ -500,6 +602,20 @@ def compute_rankings(
         # ターゲット文字列の一部を含むだけの表層断片ノイズを抑制
         if len(w) <= 3 and w in target and not in_link and not in_intro:
             scores[idx] -= 0.06
+
+        # 字面がかぶるだけの語（運命→救命・薄命、直観→楽観・静観、秩序→動労）が
+        # 意味の近い語（直観→ひらめき）より近く出ると、距離が「連想の手がかり」にならない。
+        # 記事のリンクや導入部に出てこない字面かぶりは下げる。
+        if not in_link and not in_intro and w not in alias_set and target_chars & set(w) and target not in w:
+            scores[idx] -= 0.045
+
+        # 活用形の切れ端・ひらがなの断片（って・でき・より・対す・見直さ）は答えの近くに置かない
+        if w not in linked_set and (
+            re.fullmatch(r"[ぁ-ん]{1,3}", w)
+            or re.fullmatch(r"[一-龥]+[さしすせそっ]", w)
+            or re.fullmatch(r"[一-龥]+[ぁ-ん]*[さそせっ]", w) and len(w) >= 3
+        ):
+            scores[idx] -= 0.08
 
     sorted_indices = np.argsort(-scores)
     ranked_words = [target]
@@ -627,6 +743,11 @@ def generate_problem(
         }
 
     aliases = filter_aliases(info["title"], list(dict.fromkeys((extra_aliases or []) + info["redirects"])))
+    info["aliases"] = aliases
+    bridges = CURATED_CONCEPT_BRIDGES.get(info["title"], [])
+    if bridges:
+        # 手で選んだ連想語は記事リンクと同じ扱いにして、距離の計算でも近くに寄せる
+        info["linked_words"] = list(dict.fromkeys(bridges + info["linked_words"]))
     ranked_words = compute_rankings(
         model,
         base_vocab,
@@ -634,6 +755,18 @@ def generate_problem(
         info,
         max_words=max_words,
     )
+    ranked_words = apply_curated_ranking_and_motifs(info["title"], ranked_words, max_words=max_words)
+
+    if info["title"] in CURATED_TEXT_PUZZLES:
+        cs = CURATED_TEXT_PUZZLES[info["title"]]
+        info["text_puzzle"] = {
+            "sentence_1": cs[0], "sentence_2": cs[1], "sentence_3": cs[2], "sentence_4": "",
+            "raw_sentences": info["text_puzzle"]["raw_sentences"],
+        }
+    else:
+        info["text_puzzle"] = build_text_puzzle(
+            model, info["title"], aliases, info["extract"], info["body_extract"]
+        )
 
     masked_summary = create_masked_summary(info["extract"], info["title"], aliases)
     clean_cats = [
@@ -715,8 +848,72 @@ REFILL_CANDIDATES: list[tuple[str, list[str], str]] = [
     ("貨幣", ["かへい", "おかね", "マネー"], "auto"),
     ("労働", ["ろうどう", "ワーク"], "auto"),
     ("遊び", ["あそび", "遊戯", "プレイ"], "auto"),
-    ("沈黙", ["ちんもく", "サイレンス"], "auto"),
+    # 「沈黙」は ja.wikipedia では曖昧さ回避ページなので外した（2026-12-22 確認）
     ("秘密", ["ひみつ", "シークレット"], "auto"),
+    # --- 2026-12-22 追加分 ---
+    # どれも ja.wikipedia で曖昧さ回避でない記事があることを確かめた。
+    # 代表画像がある記事（画像版になりやすい）とない記事（文字版）を交互に並べ、
+    # 文字版ばかり何週間も続かないようにしている。
+    ("革命", ["かくめい", "レボリューション"], "auto"),
+    ("嘘", ["うそ", "虚偽", "偽り"], "auto"),
+    ("死", ["し", "死亡", "デス"], "auto"),
+    ("嫉妬", ["しっと", "ジェラシー", "やきもち"], "auto"),
+    ("家族", ["かぞく", "ファミリー"], "auto"),
+    ("怒り", ["いかり", "憤り", "怒"], "auto"),
+    ("祈り", ["いのり", "祈祷", "祈願"], "auto"),
+    ("悲しみ", ["かなしみ", "悲哀"], "auto"),
+    ("笑い", ["わらい", "笑う"], "auto"),
+    ("睡眠", ["すいみん", "眠り", "スリープ"], "auto"),
+    ("暦", ["こよみ", "れき", "カレンダー"], "auto"),
+    ("迷信", ["めいしん"], "auto"),
+    ("季節", ["きせつ", "シーズン", "四季"], "auto"),
+    ("伝統", ["でんとう", "トラディション"], "auto"),
+    ("退屈", ["たいくつ", "倦怠"], "auto"),
+    ("名誉", ["めいよ", "栄誉"], "auto"),
+    ("友情", ["ゆうじょう", "友愛"], "auto"),
+    ("奇跡", ["きせき", "ミラクル", "奇蹟"], "auto"),
+    ("夜", ["よる", "夜間", "ナイト"], "auto"),
+    ("流行", ["りゅうこう", "はやり", "ブーム", "トレンド"], "auto"),
+    ("病気", ["びょうき", "病", "疾患", "疾病"], "auto"),
+    ("好奇心", ["こうきしん"], "auto"),
+    ("悪魔", ["あくま", "デーモン", "サタン"], "auto"),
+    ("責任", ["せきにん"], "auto"),
+    ("天使", ["てんし", "エンジェル"], "auto"),
+    ("義務", ["ぎむ"], "auto"),
+    ("風", ["かぜ", "ウィンド"], "auto"),
+    ("権利", ["けんり"], "auto"),
+    ("痛み", ["いたみ", "疼痛", "苦痛"], "auto"),
+    ("錯覚", ["さっかく", "イリュージョン"], "auto"),
+    ("名前", ["なまえ", "名称"], "auto"),
+    ("模倣", ["もほう", "まね", "真似"], "auto"),
+    ("市場", ["しじょう", "いちば", "マーケット"], "auto"),
+    ("発明", ["はつめい"], "auto"),
+    ("都市", ["とし", "シティ"], "auto"),
+    ("国家", ["こっか", "ネーション"], "auto"),
+    ("犯罪", ["はんざい", "罪"], "auto"),
+    ("戦争", ["せんそう", "ウォー"], "auto"),
+    ("裁判", ["さいばん"], "auto"),
+    ("宗教", ["しゅうきょう", "信仰"], "auto"),
+    ("鬼", ["おに"], "auto"),
+    ("自然", ["しぜん", "ネイチャー"], "auto"),
+    ("宇宙", ["うちゅう", "ユニバース", "コスモス"], "auto"),
+    ("老化", ["ろうか", "エイジング", "老い"], "auto"),
+    ("進化", ["しんか", "エボリューション"], "auto"),
+    ("成長", ["せいちょう"], "auto"),
+    ("教育", ["きょういく", "エデュケーション"], "auto"),
+    ("贈与", ["ぞうよ", "贈り物"], "auto"),
+    ("習慣", ["しゅうかん", "癖"], "auto"),
+    ("均衡", ["きんこう", "バランス", "釣り合い"], "auto"),
+    ("呼吸", ["こきゅう", "息"], "auto"),
+    ("記録", ["きろく", "レコード"], "auto"),
+    ("視覚", ["しかく", "視力"], "auto"),
+    ("味覚", ["みかく"], "auto"),
+    ("涙", ["なみだ"], "auto"),
+    ("心", ["こころ", "ハート"], "auto"),
+    ("鏡", ["かがみ", "ミラー"], "auto"),
+    ("速度", ["そくど", "スピード", "速さ"], "auto"),
+    ("迷路", ["めいろ", "ラビリンス", "迷宮"], "auto"),
+    ("数", ["かず"], "auto"),
 ]
 
 
@@ -756,6 +953,82 @@ CURATED_CONCEPT_BRIDGES: dict[str, list[str]] = {
     "記憶": ["学習", "思い出", "脳", "忘却", "認知", "過去", "経験", "記録", "歴史", "懐かしさ", "暗記", "睡眠", "心", "知識", "印象"],
     "時間": ["時刻", "空間", "秒", "分", "過去", "現在", "未来", "永遠", "瞬間", "歴史", "時代", "時空", "変化", "流れ", "寿命", "歳月", "世紀", "時計"],
 }
+
+# 2026-12-22 追加: 自動補充の候補にも「人が思いつく連想語」を手で添える。
+# 埋め込みだけだと字面がかぶる語（運命→救命）が近く、意味の近い語（直観→ひらめき）が遠くなり、
+# 距離が次の一手の手がかりにならなかったため（docs/プレイ検証_20261222.md）。
+CURATED_CONCEPT_BRIDGES.update({
+    "想像力": ["想像", "空想", "イメージ", "創造", "発想", "妄想", "夢", "幻想", "ひらめき", "アイデア", "芸術", "物語", "心", "直感"],
+    "共感": ["同情", "思いやり", "理解", "感情", "気持ち", "優しさ", "同調", "共鳴", "心", "人間関係", "愛情", "慈悲", "絆"],
+    "勇気": ["勇敢", "度胸", "恐怖", "挑戦", "冒険", "英雄", "決断", "覚悟", "信念", "強さ", "臆病", "希望", "根性"],
+    "欲望": ["欲求", "欲", "願望", "本能", "快楽", "煩悩", "執着", "性欲", "食欲", "金銭", "野心", "衝動", "満足"],
+    "道徳": ["倫理", "善", "悪", "正義", "良心", "規範", "マナー", "常識", "徳", "教育", "宗教", "法律", "責任"],
+    "権力": ["支配", "権威", "政治", "国家", "統治", "政府", "王", "独裁", "軍隊", "影響力", "力", "暴力", "法律"],
+    "貨幣": ["お金", "通貨", "硬貨", "紙幣", "経済", "価値", "交換", "銀行", "商売", "財産", "市場", "金銭", "資本"],
+    "労働": ["仕事", "職業", "雇用", "賃金", "給料", "会社", "生産", "勤務", "汗", "経済", "生活", "職場", "時間"],
+    "遊び": ["遊戯", "ゲーム", "娯楽", "子供", "おもちゃ", "趣味", "楽しみ", "スポーツ", "余暇", "笑い", "自由", "想像"],
+    "秘密": ["内緒", "隠し事", "暗号", "機密", "嘘", "謎", "沈黙", "情報", "信頼", "告白", "プライバシー", "鍵"],
+    "革命": ["反乱", "改革", "戦争", "自由", "民衆", "政府", "王政", "共和制", "フランス革命", "変革", "独立", "暴動"],
+    "嘘": ["偽り", "虚偽", "詐欺", "真実", "本当", "秘密", "言い訳", "隠し事", "信頼", "裏切り", "騙し", "冗談"],
+    "死": ["生", "生命", "命", "葬式", "墓", "寿命", "病気", "老い", "魂", "天国", "地獄", "骸骨", "永遠", "悲しみ"],
+    "嫉妬": ["やきもち", "羨望", "憎しみ", "怒り", "恋愛", "愛", "独占", "劣等感", "競争", "不安", "感情", "恨み"],
+    "家族": ["親", "子供", "兄弟", "夫婦", "家庭", "親子", "祖父母", "結婚", "家", "血縁", "愛情", "絆", "親戚"],
+    "怒り": ["憤り", "感情", "苛立ち", "憎しみ", "喧嘩", "暴力", "不満", "ストレス", "興奮", "復讐", "嫉妬", "悲しみ"],
+    "祈り": ["祈祷", "信仰", "宗教", "神", "願い", "礼拝", "仏", "感謝", "瞑想", "教会", "寺", "神社", "希望"],
+    "悲しみ": ["悲哀", "涙", "感情", "喪失", "別れ", "死", "孤独", "絶望", "苦しみ", "寂しさ", "泣く", "喜び"],
+    "笑い": ["笑顔", "ユーモア", "冗談", "喜び", "お笑い", "楽しみ", "幸せ", "喜劇", "漫才", "感情", "遊び"],
+    "睡眠": ["眠り", "夢", "休息", "夜", "疲労", "ベッド", "布団", "いびき", "不眠", "意識", "レム睡眠", "昼寝"],
+    "暦": ["カレンダー", "月日", "日付", "年", "季節", "太陽暦", "太陰暦", "時間", "祝日", "天文学", "曜日", "時計"],
+    "迷信": ["縁起", "占い", "ジンクス", "言い伝え", "呪い", "信仰", "宗教", "幸運", "不吉", "お守り", "科学"],
+    "季節": ["四季", "春", "夏", "秋", "冬", "気候", "天気", "暦", "自然", "花", "紅葉", "雪", "時間"],
+    "伝統": ["文化", "習慣", "歴史", "風習", "祭り", "儀式", "古典", "継承", "保守", "民俗", "職人", "過去"],
+    "退屈": ["暇", "倦怠", "無関心", "時間", "怠惰", "憂鬱", "空虚", "面白さ", "好奇心", "遊び", "疲労", "孤独"],
+    "名誉": ["栄誉", "誇り", "尊敬", "評判", "名声", "勲章", "恥", "武士", "地位", "称賛", "信用", "賞"],
+    "友情": ["友人", "友達", "仲間", "親友", "絆", "信頼", "愛情", "人間関係", "協力", "友愛", "青春", "思いやり"],
+    "奇跡": ["神", "信仰", "宗教", "偶然", "幸運", "不思議", "神秘", "超自然", "救い", "祈り", "聖人", "魔法"],
+    "夜": ["闇", "暗闇", "月", "星", "睡眠", "夜空", "深夜", "昼", "夕方", "夢", "静寂", "明かり"],
+    "流行": ["ブーム", "トレンド", "ファッション", "人気", "大衆", "若者", "文化", "メディア", "伝染", "話題", "時代"],
+    "病気": ["病", "疾患", "健康", "医療", "病院", "医者", "症状", "治療", "薬", "感染症", "痛み", "死"],
+    "好奇心": ["興味", "関心", "探究", "疑問", "知識", "冒険", "発見", "学習", "子供", "科学", "驚き", "想像"],
+    "悪魔": ["悪", "地獄", "天使", "神", "鬼", "魔王", "誘惑", "呪い", "罪", "宗教", "怪物", "サタン"],
+    "責任": ["義務", "役割", "自由", "罪", "仕事", "約束", "信頼", "失敗", "謝罪", "判断", "結果", "道徳"],
+    "天使": ["神", "天国", "翼", "悪魔", "宗教", "聖書", "使者", "光", "キリスト教", "神秘", "守護", "祈り"],
+    "義務": ["責任", "権利", "法律", "規則", "道徳", "仕事", "命令", "規範", "国家", "教育", "納税", "約束"],
+    "風": ["空気", "台風", "気象", "天気", "嵐", "雲", "気圧", "そよ風", "風車", "空", "雨", "季節"],
+    "権利": ["義務", "自由", "法律", "人権", "憲法", "正義", "平等", "主張", "財産", "責任", "社会", "政治"],
+    "痛み": ["苦痛", "病気", "けが", "傷", "感覚", "神経", "苦しみ", "悲しみ", "治療", "薬", "怪我", "頭痛"],
+    "錯覚": ["幻覚", "知覚", "視覚", "錯視", "勘違い", "誤解", "脳", "感覚", "幻想", "目", "トリック", "認知"],
+    "名前": ["名称", "苗字", "氏名", "呼び名", "あだ名", "言葉", "名詞", "命名", "人間", "家族", "記号"],
+    "模倣": ["真似", "コピー", "学習", "複製", "物まね", "創造", "芸術", "影響", "子供", "動物", "伝統"],
+    "市場": ["経済", "商売", "取引", "売買", "商品", "価格", "需要", "供給", "お金", "店", "競争", "株"],
+    "発明": ["発見", "技術", "工夫", "特許", "科学", "道具", "機械", "創造", "アイデア", "エジソン", "発明家"],
+    "都市": ["街", "町", "都会", "首都", "人口", "建物", "交通", "田舎", "ビル", "国家", "文明", "市民"],
+    "国家": ["国", "政府", "政治", "国民", "領土", "主権", "憲法", "権力", "法律", "戦争", "社会", "王"],
+    "犯罪": ["罪", "犯人", "警察", "法律", "刑罰", "裁判", "事件", "殺人", "泥棒", "刑務所", "被害者", "悪"],
+    "戦争": ["平和", "軍隊", "兵士", "武器", "紛争", "戦闘", "国家", "暴力", "死", "勝利", "敗北", "革命"],
+    "裁判": ["法律", "裁判官", "弁護士", "判決", "法廷", "犯罪", "罪", "正義", "検察", "証拠", "罰", "刑罰"],
+    "宗教": ["信仰", "神", "仏教", "キリスト教", "祈り", "教会", "寺", "神道", "教義", "儀式", "聖書", "神話"],
+    "鬼": ["妖怪", "怪物", "悪魔", "角", "節分", "昔話", "地獄", "桃太郎", "神", "幽霊", "恐怖", "伝説"],
+    "自然": ["環境", "森", "山", "海", "動物", "植物", "地球", "生態系", "人工", "宇宙", "生命", "風景"],
+    "宇宙": ["星", "銀河", "惑星", "太陽", "地球", "月", "天文学", "宇宙飛行士", "ブラックホール", "無限", "空間"],
+    "老化": ["老い", "加齢", "高齢者", "寿命", "若さ", "成長", "死", "健康", "病気", "細胞", "時間", "しわ"],
+    "進化": ["ダーウィン", "生物", "自然選択", "遺伝", "変化", "適応", "種", "化石", "生命", "成長", "発展"],
+    "成長": ["発達", "発展", "成熟", "子供", "大人", "学習", "教育", "変化", "進化", "経験", "経済", "努力"],
+    "教育": ["学校", "学習", "先生", "教師", "生徒", "授業", "勉強", "知識", "大学", "子供", "成長", "訓練"],
+    "贈与": ["贈り物", "プレゼント", "寄付", "交換", "お返し", "感謝", "財産", "税金", "遺産", "親切", "経済"],
+    "習慣": ["癖", "日課", "風習", "伝統", "生活", "繰り返し", "行動", "文化", "規則", "趣味", "依存"],
+    "均衡": ["バランス", "釣り合い", "安定", "調和", "平衡", "中立", "秩序", "力", "公平", "天秤", "経済"],
+    "呼吸": ["息", "肺", "酸素", "二酸化炭素", "空気", "生命", "心臓", "吸入", "鼻", "口", "運動", "睡眠"],
+    "記録": ["記憶", "歴史", "日記", "文書", "データ", "保存", "写真", "書類", "証拠", "新記録", "記述"],
+    "視覚": ["目", "視力", "見る", "光", "色", "知覚", "感覚", "網膜", "脳", "眼鏡", "聴覚", "錯覚"],
+    "味覚": ["味", "舌", "甘味", "塩味", "酸味", "苦味", "うま味", "感覚", "食べ物", "料理", "嗅覚", "食事"],
+    "涙": ["泣く", "悲しみ", "目", "感情", "感動", "喜び", "号泣", "痛み", "嗚咽", "別れ", "笑い"],
+    "心": ["精神", "感情", "気持ち", "意識", "魂", "思い", "心理", "心臓", "愛", "頭", "体", "記憶"],
+    "鏡": ["反射", "姿", "自分", "光", "ガラス", "化粧", "左右", "映像", "顔", "水面", "自己", "虚像"],
+    "速度": ["速さ", "スピード", "時間", "距離", "加速度", "運動", "物理学", "車", "光速", "速い", "遅い"],
+    "迷路": ["迷宮", "出口", "道", "パズル", "ゲーム", "謎", "壁", "ラビリンス", "地図", "探検", "遊び"],
+    "数": ["数字", "数学", "計算", "整数", "自然数", "算数", "量", "記号", "ゼロ", "無限", "論理", "統計"],
+})
 
 # 文字版で1手目から辞書定義（〇〇とは〜）で即バレしないための3段階推理文
 CURATED_TEXT_PUZZLES: dict[str, list[str]] = {
@@ -846,7 +1119,7 @@ def rerank_existing_problems(
 
     jst = datetime.timezone(datetime.timedelta(hours=9))
     today_date = datetime.datetime.now(jst).date()
-    old_files = sorted(DATA_DIR.glob("2026-*.json"))
+    old_files = sorted(DATA_DIR.glob("[0-9][0-9][0-9][0-9]-*.json"))
     start_date = today_date - datetime.timedelta(days=len(old_files) - 1)
     images_dir = DATA_DIR / "images"
 
@@ -998,7 +1271,7 @@ def refill_problems(
     for d_dir in [DATA_DIR, QUEUE_DIR]:
         if not d_dir.exists():
             continue
-        for jf in d_dir.glob("2026-*.json"):
+        for jf in d_dir.glob("[0-9][0-9][0-9][0-9]-*.json"):
             all_dates.append(jf.stem)
             try:
                 jd = json.loads(jf.read_text(encoding="utf-8"))
@@ -1019,9 +1292,12 @@ def refill_problems(
     available = [c for c in REFILL_CANDIDATES if c[0] not in used_targets]
     created: list[dict[str, Any]] = []
 
-    for i in range(min(days, len(available))):
-        target_date = (start_date + datetime.timedelta(days=i)).isoformat()
-        title, aliases, mode_req = available[i]
+    # 1つの候補で失敗しても日付に穴を空けず、次の候補で同じ日を埋める
+    day_offset = 0
+    for title, aliases, mode_req in available:
+        if day_offset >= days:
+            break
+        target_date = (start_date + datetime.timedelta(days=day_offset)).isoformat()
         dest = DATA_DIR if target_date <= today_date.isoformat() else QUEUE_DIR
         try:
             p = generate_problem(
@@ -1036,10 +1312,13 @@ def refill_problems(
                 max_words=max_words,
             )
             created.append(p)
+            day_offset += 1
             time.sleep(0.3)
         except Exception as e:
-            print(f"[補充エラー] {target_date} ({title}): {e}")
+            print(f"[補充エラー] {target_date} ({title}): {e} -> 次の候補で同じ日を埋めます")
 
+    if day_offset < days:
+        print(f"⚠️ 候補が足りず {days} 日分のうち {day_offset} 日分しか補充できませんでした。REFILL_CANDIDATES に語を足してください。")
     return created
 
 
@@ -1055,6 +1334,7 @@ def main() -> None:
     parser.add_argument("--rerank-existing", action="store_true", help="data/ にある既存の問題の距離データだけを、今の辞書で作り直す（画像・出題文はそのまま）")
     parser.add_argument("--refill", action="store_true", help="候補プールから次のN日分を queue/ に自動補充する")
     parser.add_argument("--days", type=int, default=10, help="--refill 時の生成日数 (デフォルト: 10)")
+    parser.add_argument("--regenerate-queue", action="store_true", help="queue/ にある未公開の問題を、同じ日付・同じ答え・同じ形式のまま今の作り方で作り直す")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir) if args.out_dir else DATA_DIR
@@ -1068,6 +1348,20 @@ def main() -> None:
     if args.rerank_existing:
         generated = rerank_existing_problems(model, base_vocab, base_embeddings, max_words=args.vocab_size)
         update_manifest(generated, manifest_dir=DATA_DIR)
+        return
+    elif args.regenerate_queue:
+        for qf in sorted(QUEUE_DIR.glob("[0-9][0-9][0-9][0-9]-*.json")):
+            qd = json.loads(qf.read_text(encoding="utf-8"))
+            cand = {c[0]: c[1] for c in REFILL_CANDIDATES}
+            try:
+                generate_problem(
+                    qd["id"], qd["target"], model, base_vocab, base_embeddings,
+                    extra_aliases=cand.get(qd["target"], []) or qd.get("aliases", []),
+                    force_mode=qd.get("mode", "auto"), out_dir=QUEUE_DIR, max_words=args.vocab_size,
+                )
+                time.sleep(0.3)
+            except Exception as e:
+                print(f"[作り直しエラー] {qf.name} ({qd.get('target')}): {e}（元のファイルのまま）")
         return
     elif args.refill:
         refilled = refill_problems(model, base_vocab, base_embeddings, days=args.days, max_words=args.vocab_size)

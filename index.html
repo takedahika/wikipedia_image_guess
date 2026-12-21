@@ -9,7 +9,7 @@
   <meta property="og:description" content="Wikipediaの画像や文章から記事名を当てる日替わり連想ゲーム。6回以内に答えとの距離0を的中させよう！" />
   <meta property="og:type" content="website" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🔍</text></svg>" />
-  <link rel="stylesheet" href="./style.css?v=20261112_02" />
+  <link rel="stylesheet" href="./style.css?v=20261222_01" />
 </head>
 <body>
   <!-- トースト通知 -->
@@ -225,7 +225,7 @@
           <!-- ヒント3: 冒頭定義文 (6回目挑戦時 / 5回ミス・ラストチャンス) -->
           <div id="hint-item-3" class="hint-timeline-item hidden">
             <div class="hint-item-badge">ヒント 3（6回目挑戦時 / ラストチャンス）</div>
-            <div class="hint-item-title">📝 記事の導入部（伏せ字）</div>
+            <div class="hint-item-title">💡 頭文字（画像版は導入部の伏せ字も）</div>
             <div id="hint-item-3-body" class="hint-item-body"></div>
           </div>
 
@@ -296,7 +296,7 @@
           <strong id="modal-stat-attempts" class="result-stat-num">3/6</strong>
         </div>
         <div class="result-stat-box">
-          <span class="result-stat-label">最小距離</span>
+          <span class="result-stat-label">外した中の最小距離</span>
           <strong id="modal-stat-best" class="result-stat-num">距離 0</strong>
         </div>
         <div class="result-stat-box">
@@ -304,6 +304,30 @@
           <strong id="modal-stat-mode" class="result-stat-num">画像版</strong>
         </div>
       </div>
+
+      <section class="result-extra" aria-labelledby="neighbors-heading">
+        <h3 id="neighbors-heading" class="result-extra-title">🔎 答えのすぐ近くにあった言葉</h3>
+        <ol id="modal-neighbors" class="neighbor-list"></ol>
+        <p id="modal-neighbors-note" class="result-extra-note"></p>
+      </section>
+
+      <section class="result-extra" aria-labelledby="record-heading">
+        <h3 id="record-heading" class="result-extra-title">📈 あなたの成績</h3>
+        <div class="result-stats-grid">
+          <div class="result-stat-box">
+            <span class="result-stat-label">連続正解</span>
+            <strong id="modal-record-streak" class="result-stat-num">-</strong>
+          </div>
+          <div class="result-stat-box">
+            <span class="result-stat-label">正解率</span>
+            <strong id="modal-record-rate" class="result-stat-num">-</strong>
+          </div>
+          <div class="result-stat-box">
+            <span class="result-stat-label">平均手数</span>
+            <strong id="modal-record-avg" class="result-stat-num">-</strong>
+          </div>
+        </div>
+      </section>
 
       <div class="modal-next-wrap">
         <button id="btn-next-image-modal" type="button" class="next-problem-btn next-image-btn">
@@ -342,10 +366,10 @@
           <li><strong>正解との距離（0で正解！）を判定</strong>: 100,000語の辞書から、AIモデルが算出した「正解記事との意味的な距離」が返ってきます。写っている物そのものではなく、<strong>それが象徴する抽象概念</strong>を考えるのがコツです！</li>
           <li><strong>後半3回（4・5・6回目）で核心ヒントが順次開放</strong>:
             <ul style="margin: 4px 0 0 16px; font-size: 0.8rem; color: #cbd5e1;">
-              <li>1〜3回目: ノーヒント（自力連想ゾーン）</li>
+              <li>1〜3回目: ノーヒント（自力連想ゾーン）。文字版の文は「答えを言い当てにくい文」から順に出ます</li>
               <li>4回目（3回ミス）: 🏷️ 分野カテゴリ ＆ 📑 目次テーマ（文字版は第2文も開放）</li>
               <li>5回目（4回ミス）: 🔥 答えに非常に近い関連ワード</li>
-              <li>6回目（5回ミス）: 📝 記事の導入部・定義文（文字版は第3文を開放）</li>
+              <li>6回目（5回ミス）: 💡 頭文字（文字版は第3文＝定義文も開放）</li>
             </ul>
           </li>
           <li><strong>6回以内に距離0を的中させよう！</strong>: 辞書にない単語は回数を消費しません。</li>
@@ -370,6 +394,6 @@
     </div>
   </div>
 
-  <script src="./app.js?v=20261112_02" defer></script>
+  <script src="./app.js?v=20261222_01" defer></script>
 </body>
 </html>

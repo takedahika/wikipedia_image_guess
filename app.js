@@ -100,6 +100,11 @@
     modalStatAttempts: document.getElementById("modal-stat-attempts"),
     modalStatBest: document.getElementById("modal-stat-best"),
     modalStatMode: document.getElementById("modal-stat-mode"),
+    modalNeighbors: document.getElementById("modal-neighbors"),
+    modalNeighborsNote: document.getElementById("modal-neighbors-note"),
+    modalRecordStreak: document.getElementById("modal-record-streak"),
+    modalRecordRate: document.getElementById("modal-record-rate"),
+    modalRecordAvg: document.getElementById("modal-record-avg"),
     shareTextarea: document.getElementById("share-textarea"),
     btnCopyShare: document.getElementById("btn-copy-share"),
     btnXShare: document.getElementById("btn-x-share"),
@@ -523,9 +528,9 @@
     // 1. スロット・トラッカーの更新 (Wordle風)
     if (el.charLenBadge) {
       const cLen = state.problem.hints?.char_length || state.problem.target?.length || "-";
-      el.charLenBadge.textContent = (missesCount >= 3 || isFinished)
-        ? `🔤 答え: ${cLen}文字`
-        : "🎯 抽象概念を推理";
+      // 文字数は最初から出す（README の説明どおり）。1文字の答え（光・影・熱）だと
+      // 文字数なしでは候補が広すぎ、最初の3手が当てずっぽうになっていた
+      el.charLenBadge.textContent = `🔤 答え: ${cLen}文字`;
     }
 
     el.triesRemainingLabel.textContent = isFinished
@@ -723,11 +728,13 @@
     // ヒント3: 冒頭伏せ字抜粋 (6回目挑戦時 / 5回ミス・ラストチャンス)
     if (missesCount >= 5 || isFinished) {
       el.hintItem3.classList.remove("hidden");
-      const masked =
-        state.problem.mode === "text"
-          ? (state.problem.text_puzzle?.sentence_3 || h.masked_summary || "（上部の第3文が開放されました）")
-          : (h.masked_summary || "（データなし）");
-      el.hintItem3Body.innerHTML = `<blockquote>${escapeHtml(masked)}</blockquote>`;
+      // 文字版は第3文が上に開くので、ここで同じ文を繰り返さず頭文字を出す（以前は同じ文が2回出ていた）
+      const firstChar = h.first_char || state.problem.target?.[0] || "";
+      const firstCharHtml = firstChar
+        ? `<div class="hint-tag-list" style="margin-bottom: 6px;"><span class="hint-tag">💡 頭文字は「${escapeHtml(firstChar)}」</span></div>`
+        : "";
+      const masked = state.problem.mode === "text" ? "" : (h.masked_summary || "");
+      el.hintItem3Body.innerHTML = firstCharHtml + (masked ? `<blockquote>${escapeHtml(masked)}</blockquote>` : "");
     } else {
       el.hintItem3.classList.add("hidden");
     }
@@ -856,8 +863,10 @@
     if (!state.problem) return;
 
     const attemptsCount = state.guesses.length;
-    const minDistance = state.guesses.length > 0
-      ? Math.min(...state.guesses.map((g) => Math.max(0, g.rank - 1)))
+    // 正解した日は最小距離が必ず 0 になって意味がないので、外した推測の中の最小距離を出す
+    const missed = state.guesses.filter((g) => !g.isWin);
+    const minDistance = missed.length > 0
+      ? Math.min(...missed.map((g) => Math.max(0, g.rank - 1)))
       : null;
 
     if (state.cleared) {
@@ -881,14 +890,94 @@
       state.problem.article_url ||
       `https://ja.wikipedia.org/wiki/${encodeURIComponent(state.problem.target)}`;
 
-    el.modalStatBest.textContent = minDistance !== null ? `距離 ${minDistance.toLocaleString()}` : "-";
+    el.modalStatBest.textContent = minDistance !== null ? `距離 ${minDistance.toLocaleString()}` : "一発";
     el.modalStatMode.textContent = state.problem.mode === "text" ? "📝 文字版" : "🖼️ 画像版";
+
+    renderNeighbors();
+    renderRecord();
 
     const shareText = buildShareText();
     el.shareTextarea.value = shareText;
     el.btnXShare.href = `https://twitter.com/intent/tweet?text=${encodeURIComponent(shareText)}`;
 
     el.resultModal.classList.remove("hidden");
+  }
+
+  /**
+   * 結果画面: 答えのすぐ近くにあった言葉 TOP10
+   * 1手で当たった日でも「他にどんな言葉が近かったか」を眺める楽しみが残るようにする。
+   */
+  function renderNeighbors() {
+    if (!el.modalNeighbors) return;
+    const words = Array.isArray(state.problem.words) ? state.problem.words : [];
+    const guessed = new Set(state.guesses.map((g) => g.word));
+    el.modalNeighbors.replaceChildren();
+    for (const w of words.slice(1, 11)) {
+      const li = document.createElement("li");
+      const word = document.createElement("span");
+      word.textContent = w;
+      if (guessed.has(w)) {
+        word.className = "neighbor-mine";
+        word.textContent = `${w}（あなた）`;
+      }
+      const dist = document.createElement("span");
+      dist.className = "neighbor-dist";
+      const r = state.rankMap.get(normalizeInput(w));
+      dist.textContent = r ? `距離 ${r - 1}` : "";
+      li.append(word, dist);
+      el.modalNeighbors.appendChild(li);
+    }
+    const misses = state.guesses.filter((g) => !g.isWin);
+    if (el.modalNeighborsNote) {
+      if (misses.length > 0) {
+        const best = misses.reduce((a, b) => (a.rank <= b.rank ? a : b));
+        el.modalNeighborsNote.textContent = `外した中でいちばん近かったのは「${best.word}」（距離 ${(best.rank - 1).toLocaleString()}）でした。`;
+      } else {
+        el.modalNeighborsNote.textContent = "一発正解！ほかにもこんな言葉が近くにありました。";
+      }
+    }
+  }
+
+  /**
+   * 結果画面: これまでの成績（このブラウザの記録から集計）
+   */
+  function computeRecord() {
+    const problems = [...(state.manifest?.problems || [])].sort((a, b) => (a.id < b.id ? 1 : -1));
+    let played = 0;
+    let cleared = 0;
+    let attemptsSum = 0;
+    let streak = 0;
+    let streakOpen = true;
+    for (const p of problems) {
+      let saved = null;
+      try {
+        saved = JSON.parse(localStorage.getItem(STORAGE_PREFIX + p.id) || "null");
+      } catch (_) {
+        saved = null;
+      }
+      const finished = saved && (saved.cleared || saved.failed);
+      if (finished) {
+        played += 1;
+        if (saved.cleared) {
+          cleared += 1;
+          attemptsSum += Array.isArray(saved.guesses) ? saved.guesses.length : 0;
+        }
+      }
+      // 連続正解: 新しい問題から数え、未プレイの問題は飛ばし、失敗で止める
+      if (streakOpen && finished) {
+        if (saved.cleared) streak += 1;
+        else streakOpen = false;
+      }
+    }
+    return { played, cleared, attemptsSum, streak };
+  }
+
+  function renderRecord() {
+    if (!el.modalRecordStreak) return;
+    const { played, cleared, attemptsSum, streak } = computeRecord();
+    el.modalRecordStreak.textContent = `${streak}問`;
+    el.modalRecordRate.textContent = played > 0 ? `${Math.round((cleared / played) * 100)}%` : "-";
+    el.modalRecordAvg.textContent = cleared > 0 ? `${(attemptsSum / cleared).toFixed(1)}手` : "-";
   }
 
   /**

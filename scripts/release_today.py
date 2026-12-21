@@ -54,7 +54,7 @@ def release(target_date: str | None = None) -> None:
 
     # 2. data/ 内の全問題をスキャンし、manifest.json を作成 (<= today_str のみ)
     problems_meta: list[dict[str, Any]] = []
-    for jf in sorted(DATA_DIR.glob("2026-*.json"), reverse=True):
+    for jf in sorted(DATA_DIR.glob("[0-9][0-9][0-9][0-9]-*.json"), reverse=True):
         pid = jf.stem
         if pid > today_str:
             # 未来の問題が紛れ込んでいれば queue/ に退避

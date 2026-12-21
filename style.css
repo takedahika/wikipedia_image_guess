@@ -1280,3 +1280,46 @@ body {
   from { opacity: 0; transform: translateY(-8px); }
   to { opacity: 1; transform: translateY(0); }
 }
+
+/* 結果画面: 答えの近くの言葉・成績 (2026-12-22) */
+.result-extra {
+  margin-bottom: 14px;
+}
+
+.result-extra-title {
+  font-size: 0.85rem;
+  color: var(--text-main);
+  margin: 0 0 6px;
+}
+
+.neighbor-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 12px;
+  margin: 0;
+  padding-left: 1.6em;
+  font-size: 0.85rem;
+  color: var(--text-main);
+}
+
+.neighbor-list li::marker {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+.neighbor-list .neighbor-dist {
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  margin-left: 4px;
+}
+
+.neighbor-list .neighbor-mine {
+  color: #fbbf24;
+  font-weight: 700;
+}
+
+.result-extra-note {
+  margin: 6px 0 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
